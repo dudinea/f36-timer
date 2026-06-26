@@ -132,24 +132,30 @@ static void wait_ms(uint16_t ms)
 }
 
 /*
- * Returns true once per debounced button press (falling edge on PIN_BTN).
+ * Returns the button hold duration in ms on release, 0 on any other call.
+ * Both edges are debounced by 20 ms.
  * Call repeatedly from the main loop; do not call from an ISR.
  */
-static bool button_event(void)
+static uint32_t button_held_ms(void)
 {
-    static uint8_t prev = 1;
+    static uint8_t  btn  = 1;   /* last confirmed level: 1=released, 0=pressed */
+    static uint32_t t0   = 0;   /* millis() when press was confirmed            */
     uint8_t cur = (PINB >> PIN_BTN) & 1;
 
-    if (prev == 1 && cur == 0) {    /* falling edge detected */
-        wait_ms(20);                /* debounce settle time  */
-        cur = (PINB >> PIN_BTN) & 1;
-        if (cur == 0) {             /* still pressed → valid */
-            prev = 0;
-            return true;
+    if (btn == 1 && cur == 0) {             /* potential falling edge */
+        wait_ms(20);
+        if (((PINB >> PIN_BTN) & 1) == 0) {
+            btn = 0;
+            t0  = millis();
+        }
+    } else if (btn == 0 && cur == 1) {      /* potential rising edge  */
+        wait_ms(20);
+        if (((PINB >> PIN_BTN) & 1) == 1) {
+            btn = 1;
+            return millis() - t0;
         }
     }
-    prev = cur;
-    return false;
+    return 0;
 }
 
 /* Set motor ESC pulse width (uint8_t write is atomic on AVR). */
@@ -194,22 +200,21 @@ int main(void)
 
     for (;;) {
         /* ---- Button handling ------------------------------------------ */
-        if (button_event()) {
-            if (state == S_IDLE) {
-                /* Launch */
-                launch_time = millis();
-                motor_set(true);
-                dt_set(false);
-                led(PIN_RED, true);
-                state = S_MOTOR;
-            } else {
-                /* Abort flight, return to idle */
-                motor_set(false);
-                dt_set(false);
-                led(PIN_RED, false);
-                led(PIN_BLUE, true);
-                state = S_IDLE;
-            }
+        uint32_t held = button_held_ms();
+        if (state == S_IDLE && held >= 1000u) {
+            /* Long press (≥1 s) released → launch */
+            launch_time = millis();
+            motor_set(true);
+            dt_set(false);
+            led(PIN_RED, true);
+            state = S_MOTOR;
+        } else if (state != S_IDLE && held >= 250u) {
+            /* Short press (≥0.25 s) released during flight → abort */
+            motor_set(false);
+            dt_set(false);
+            led(PIN_RED, false);
+            led(PIN_BLUE, true);
+            state = S_IDLE;
         }
 
         /* Compute elapsed after the button handler so a fresh launch_time
