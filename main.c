@@ -1,0 +1,255 @@
+/*
+ * E-36 Free-Flight Timer Firmware
+ * Target: ATtiny85 @ 8 MHz (internal RC oscillator)
+ *
+ * FUSE SETTINGS (avrdude):
+ *   lfuse = 0xE2  — 8 MHz internal oscillator, CKDIV8 disabled
+ *   hfuse = 0xDF  — default, RESET/ISP pin kept active (safe to reprogram)
+ *
+ * avrdude example:
+ *   avrdude -c usbasp -p attiny85 \
+ *     -U lfuse:w:0xE2:m \
+ *     -U flash:w:main.hex:i
+ *
+ * Hardware:
+ *   PB3 — Motor ESC signal     (50 Hz servo PWM output)
+ *   PB4 — Dethermalizer servo  (50 Hz servo PWM output)
+ *   PB1 — Red LED  (resistor to GND; on during motor run, blinks during DT)
+ *   PB0 — Blue LED (resistor to GND; steady in idle, blinks during flight)
+ *   PB2 — Push button (10 kΩ pull-up to VCC, other side to GND; active-low)
+ *
+ * Flight sequence:
+ *   IDLE   Blue steady. Press button to launch.
+ *   MOTOR  Motor at full throttle for MOTOR_RUN_SECS.
+ *          Blue blinks, red steady on.
+ *   GLIDE  Motor off. Blue blinks, red off.
+ *   DT     Dethermalizer servo deploys after DT_DELAY_SECS from launch.
+ *          Blue and red both blink.
+ *   Any button press during flight → immediate abort → IDLE.
+ */
+
+#define F_CPU 8000000UL
+
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/atomic.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+/* ================================================================
+ * User-configurable parameters
+ * ================================================================ */
+#define MOTOR_RUN_SECS   7u   /* motor run duration (seconds)               */
+#define DT_DELAY_SECS   60u   /* seconds from launch until DT servo deploys */
+#define BLINK_HALF_MS  500u   /* LED blink half-period (ms) — 500 = 1 Hz   */
+
+/*
+ * Standard RC servo pulse widths.
+ * Adjust to match your ESC/servo endpoint calibration.
+ */
+#define PULSE_OFF_MS    1u    /* 1 ms → motor off / servo stowed   */
+#define PULSE_ON_MS     2u    /* 2 ms → full throttle / DT deployed */
+
+/* ================================================================
+ * Hardware pin assignments  (match schematic before changing)
+ * ================================================================ */
+#define PIN_MOTOR   PB3
+#define PIN_DT      PB4
+#define PIN_RED     PB1
+#define PIN_BLUE    PB0
+#define PIN_BTN     PB2
+
+/*
+ * The DT servo pulse is offset this many ms into the 20 ms frame
+ * so the two PWM channels never overlap.
+ * Must satisfy: DT_FRAME_OFFSET > PULSE_ON_MS  (i.e. > 2).
+ */
+#define DT_FRAME_OFFSET  3u
+
+/* ================================================================
+ * State machine
+ * ================================================================ */
+typedef enum { S_IDLE, S_MOTOR, S_GLIDE, S_DT } state_t;
+
+/* ================================================================
+ * ISR-shared variables
+ * ================================================================ */
+static volatile uint32_t g_ms       = 0;             /* 1 ms system tick  */
+static volatile uint8_t  g_motor_pw = PULSE_OFF_MS;  /* motor pulse width */
+static volatile uint8_t  g_dt_pw    = PULSE_OFF_MS;  /* DT servo pw       */
+
+/* ================================================================
+ * Timer0 Compare-Match-A ISR — fires every 1 ms
+ *
+ * Generates two software servo signals inside a 20 ms frame (50 Hz):
+ *   Motor channel (PB3): pulse starts at cycle 0
+ *   DT channel    (PB4): pulse starts at cycle DT_FRAME_OFFSET
+ *
+ * Timer setup (see main):
+ *   CTC mode, prescaler /64, OCR0A = 124
+ *   → 8 000 000 / 64 / 125 = 1000 Hz  →  1 ms period
+ * ================================================================ */
+ISR(TIMER0_COMPA_vect)
+{
+    static uint8_t cyc = 0;
+
+    g_ms++;
+
+    /* Motor channel on PB3 */
+    if (cyc == 0)
+        PORTB |= (1 << PIN_MOTOR);
+    if (cyc == g_motor_pw)
+        PORTB &= ~(1 << PIN_MOTOR);
+
+    /* DT servo channel on PB4, offset to avoid overlap with motor pulse */
+    if (cyc == DT_FRAME_OFFSET)
+        PORTB |= (1 << PIN_DT);
+    if (cyc == DT_FRAME_OFFSET + g_dt_pw)
+        PORTB &= ~(1 << PIN_DT);
+
+    if (++cyc >= 20u)
+        cyc = 0;
+}
+
+/* ================================================================
+ * Utility functions
+ * ================================================================ */
+
+/* Atomic read of the 32-bit millisecond counter. */
+static uint32_t millis(void)
+{
+    uint32_t v;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { v = g_ms; }
+    return v;
+}
+
+/* Busy-wait using the ISR-driven tick (interrupts remain enabled). */
+static void wait_ms(uint16_t ms)
+{
+    uint32_t until = millis() + ms;
+    while (millis() < until)
+        ;
+}
+
+/*
+ * Returns true once per debounced button press (falling edge on PIN_BTN).
+ * Call repeatedly from the main loop; do not call from an ISR.
+ */
+static bool button_event(void)
+{
+    static uint8_t prev = 1;
+    uint8_t cur = (PINB >> PIN_BTN) & 1;
+
+    if (prev == 1 && cur == 0) {    /* falling edge detected */
+        wait_ms(20);                /* debounce settle time  */
+        cur = (PINB >> PIN_BTN) & 1;
+        if (cur == 0) {             /* still pressed → valid */
+            prev = 0;
+            return true;
+        }
+    }
+    prev = cur;
+    return false;
+}
+
+/* Set motor ESC pulse width (uint8_t write is atomic on AVR). */
+static void motor_set(bool on)
+{
+    g_motor_pw = on ? PULSE_ON_MS : PULSE_OFF_MS;
+}
+
+/* Set DT servo pulse width. */
+static void dt_set(bool deployed)
+{
+    g_dt_pw = deployed ? PULSE_ON_MS : PULSE_OFF_MS;
+}
+
+/* Drive a single LED pin. */
+static inline void led(uint8_t pin, bool on)
+{
+    if (on) PORTB |=  (1 << pin);
+    else    PORTB &= ~(1 << pin);
+}
+
+/* ================================================================
+ * Main
+ * ================================================================ */
+int main(void)
+{
+    /* Outputs: motor, DT servo, red LED, blue LED.
+     * PIN_BTN (PB2) is input; external 10 kΩ pull-up holds it high. */
+    DDRB  = (1 << PIN_MOTOR) | (1 << PIN_DT) |
+            (1 << PIN_RED)   | (1 << PIN_BLUE);
+    PORTB = (1 << PIN_BLUE);   /* blue on, all outputs low */
+
+    /* Timer0: CTC mode, prescaler /64, OCR0A = 124  →  1 ms tick @ 8 MHz */
+    TCCR0A = (1 << WGM01);
+    TCCR0B = (1 << CS01) | (1 << CS00);
+    OCR0A  = 124;
+    TIMSK  = (1 << OCIE0A);
+    sei();
+
+    state_t  state       = S_IDLE;
+    uint32_t launch_time = 0;
+
+    for (;;) {
+        /* ---- Button handling ------------------------------------------ */
+        if (button_event()) {
+            if (state == S_IDLE) {
+                /* Launch */
+                launch_time = millis();
+                motor_set(true);
+                dt_set(false);
+                led(PIN_RED, true);
+                state = S_MOTOR;
+            } else {
+                /* Abort flight, return to idle */
+                motor_set(false);
+                dt_set(false);
+                led(PIN_RED, false);
+                led(PIN_BLUE, true);
+                state = S_IDLE;
+            }
+        }
+
+        /* Compute elapsed after the button handler so a fresh launch_time
+         * is used immediately on the same iteration.                      */
+        uint32_t now     = millis();
+        uint32_t elapsed = now - launch_time;
+
+        /* ---- State machine --------------------------------------------- */
+        switch (state) {
+
+        case S_IDLE:
+            led(PIN_BLUE, true);
+            break;
+
+        case S_MOTOR:
+            led(PIN_BLUE, (bool)((now / BLINK_HALF_MS) & 1));
+            led(PIN_RED,  true);
+            if (elapsed >= (uint32_t)MOTOR_RUN_SECS * 1000UL) {
+                motor_set(false);
+                led(PIN_RED, false);
+                state = S_GLIDE;
+            }
+            break;
+
+        case S_GLIDE:
+            led(PIN_BLUE, (bool)((now / BLINK_HALF_MS) & 1));
+            led(PIN_RED,  false);
+            if (elapsed >= (uint32_t)DT_DELAY_SECS * 1000UL) {
+                dt_set(true);
+                state = S_DT;
+            }
+            break;
+
+        case S_DT: {
+            bool b = (now / BLINK_HALF_MS) & 1;
+            led(PIN_BLUE, b);
+            led(PIN_RED,  b);
+            break;
+        }
+
+        } /* switch */
+    } /* for */
+}
