@@ -77,6 +77,14 @@ typedef enum { S_IDLE, S_MOTOR, S_GLIDE, S_DT } state_t;
 static volatile uint32_t g_ms       = 0;             /* 1 ms system tick  */
 static volatile uint8_t  g_motor_pw = PULSE_OFF_MS;  /* motor pulse width */
 static volatile uint8_t  g_dt_pw    = PULSE_OFF_MS;  /* DT servo pw       */
+static volatile uint8_t  g_led_st  = 0;              /*  LED saved state  */
+static volatile uint8_t  g_led_req  = 0;             /* LED required state  */
+
+static inline void set_led(uint8_t pin, bool on)
+{
+    if (on) PORTB |=  (1 << pin);
+    else    PORTB &= ~(1 << pin);
+}
 
 /* ================================================================
  * Timer0 Compare-Match-A ISR — fires every 1 ms
@@ -109,13 +117,23 @@ ISR(TIMER0_COMPA_vect)
 
     if (++cyc >= 20u)
         cyc = 0;
+
+    if (g_led_req != g_led_st) {
+      set_led(PIN_RED, (g_led_req >> PIN_RED) & 1);
+      set_led(PIN_BLUE, (g_led_req >> PIN_BLUE) & 1);
+      g_led_st = g_led_req;
+    }
 }
+
+
 
 /* Drive a single LED pin. */
 static inline void led(uint8_t pin, bool on)
 {
-    if (on) PORTB |=  (1 << pin);
-    else    PORTB &= ~(1 << pin);
+  /*if (on) PORTB |=  (1 << pin);
+    else    PORTB &= ~(1 << pin);*/
+    if (on) g_led_req |=  (1 << pin);
+    else    g_led_req &= ~(1 << pin);
 }
 
 /* ================================================================
