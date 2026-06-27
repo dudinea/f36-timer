@@ -32,6 +32,7 @@
 
 #include <avr/io.h>
 #include <avr/interrupt.h>
+#include <avr/eeprom.h>
 #include <util/atomic.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -39,9 +40,13 @@
 /* ================================================================
  * User-configurable parameters
  * ================================================================ */
-#define MOTOR_RUN_SECS   7u   /* motor run duration (seconds)               */
-#define DT_DELAY_SECS   60u   /* seconds from launch until DT servo deploys */
+#define MOTOR_RUN_MS_DEFAULT  7000u  /* motor run if EEPROM value is absent/invalid */
+#define MOTOR_RUN_MS_MAX     20000u  /* values above this are treated as invalid    */
+#define DT_DELAY_SECS           60u  /* seconds from launch until DT servo deploys  */
 #define BLINK_HALF_MS  500u   /* LED blink half-period (ms) — 500 = 1 Hz   */
+
+/* EEPROM layout */
+uint16_t EEMEM ee_motor_run_ms;   /* programmed motor run time in ms */
 
 /*
  * Standard RC servo pulse widths.
@@ -127,11 +132,9 @@ ISR(TIMER0_COMPA_vect)
 
 
 
-/* Drive a single LED pin. */
+/* Request a LED state change; the ISR applies it at the end of each 1 ms tick. */
 static inline void led(uint8_t pin, bool on)
 {
-  /*if (on) PORTB |=  (1 << pin);
-    else    PORTB &= ~(1 << pin);*/
     if (on) g_led_req |=  (1 << pin);
     else    g_led_req &= ~(1 << pin);
 }
@@ -177,13 +180,10 @@ static uint32_t button_held_ms(void)
         if (wait_ms(20, cur)) {
             btn = 0;
             t0  = millis();
-	    //led(PIN_RED, true);
         }
     } else if (btn == 0 && cur == 1) {      /* potential rising edge  */
-        
         if (wait_ms(20, cur)) {
             btn = 1;
-	    //led(PIN_RED, false);
             return millis() - t0;
         }
     }
@@ -212,16 +212,18 @@ int main(void)
      * PIN_BTN (PB2) is input; external 10 kΩ pull-up holds it high. */
     DDRB  = (1 << PIN_MOTOR) | (1 << PIN_DT) |
             (1 << PIN_RED)   | (1 << PIN_BLUE);
-    PORTB = (1 << PIN_BLUE);  /* blue on, all outputs low */
-    PORTB=0 ;// REMOVE!!
-    
+    PORTB = 0;   /* all outputs low; LEDs are driven via g_led_req / ISR */
+
     /* Timer0: CTC mode, prescaler /64, OCR0A = 124  →  1 ms tick @ 8 MHz */
     TCCR0A = (1 << WGM01);
     TCCR0B = (1 << CS01) | (1 << CS00);
     OCR0A  = 124;
     TIMSK  = (1 << OCIE0A);
-    /*led(PIN_RED, false);*/
     sei();
+
+    uint16_t motor_run_ms = eeprom_read_word(&ee_motor_run_ms);
+    if (motor_run_ms == 0 || motor_run_ms > MOTOR_RUN_MS_MAX)
+        motor_run_ms = MOTOR_RUN_MS_DEFAULT;
 
     state_t  state       = S_IDLE;
     uint32_t launch_time = 0;
@@ -234,14 +236,11 @@ int main(void)
             launch_time = millis();
             motor_set(true);
             dt_set(false);
-            //led(PIN_RED, true);
             state = S_MOTOR;
         } else if (state != S_IDLE && held >= 250u) {
             /* Short press (≥0.25 s) released during flight → abort */
             motor_set(false);
             dt_set(false);
-            //led(PIN_RED, false);
-            //led(PIN_BLUE, true);
             state = S_IDLE;
         }
 
@@ -261,9 +260,8 @@ int main(void)
         case S_MOTOR:
 	    led(PIN_BLUE, (bool)((now / BLINK_HALF_MS) & 1));
             led(PIN_RED,  true);
-            if (elapsed >= (uint32_t)MOTOR_RUN_SECS * 1000UL) {
+            if (elapsed >= motor_run_ms) {
                 motor_set(false);
-                //led(PIN_RED, false);
                 state = S_GLIDE;
             }
             break;
