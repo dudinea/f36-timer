@@ -111,6 +111,13 @@ ISR(TIMER0_COMPA_vect)
         cyc = 0;
 }
 
+/* Drive a single LED pin. */
+static inline void led(uint8_t pin, bool on)
+{
+    if (on) PORTB |=  (1 << pin);
+    else    PORTB &= ~(1 << pin);
+}
+
 /* ================================================================
  * Utility functions
  * ================================================================ */
@@ -124,11 +131,17 @@ static uint32_t millis(void)
 }
 
 /* Busy-wait using the ISR-driven tick (interrupts remain enabled). */
-static void wait_ms(uint16_t ms)
+static uint8_t wait_ms(uint16_t ms, uint8_t bpressed)
 {
     uint32_t until = millis() + ms;
-    while (millis() < until)
-        ;
+    uint8_t result = 1;
+    while (millis() < until) {
+      if (bpressed != ((PINB >> PIN_BTN) & 1)) {
+	result = 0;
+      }
+    }
+    return result;
+    
 }
 
 /*
@@ -143,15 +156,16 @@ static uint32_t button_held_ms(void)
     uint8_t cur = (PINB >> PIN_BTN) & 1;
 
     if (btn == 1 && cur == 0) {             /* potential falling edge */
-        wait_ms(20);
-        if (((PINB >> PIN_BTN) & 1) == 0) {
+        if (wait_ms(20, cur)) {
             btn = 0;
             t0  = millis();
+	    //led(PIN_RED, true);
         }
     } else if (btn == 0 && cur == 1) {      /* potential rising edge  */
-        wait_ms(20);
-        if (((PINB >> PIN_BTN) & 1) == 1) {
+        
+        if (wait_ms(20, cur)) {
             btn = 1;
+	    //led(PIN_RED, false);
             return millis() - t0;
         }
     }
@@ -170,12 +184,6 @@ static void dt_set(bool deployed)
     g_dt_pw = deployed ? PULSE_ON_MS : PULSE_OFF_MS;
 }
 
-/* Drive a single LED pin. */
-static inline void led(uint8_t pin, bool on)
-{
-    if (on) PORTB |=  (1 << pin);
-    else    PORTB &= ~(1 << pin);
-}
 
 /* ================================================================
  * Main
@@ -186,13 +194,15 @@ int main(void)
      * PIN_BTN (PB2) is input; external 10 kΩ pull-up holds it high. */
     DDRB  = (1 << PIN_MOTOR) | (1 << PIN_DT) |
             (1 << PIN_RED)   | (1 << PIN_BLUE);
-    PORTB = (1 << PIN_BLUE);   /* blue on, all outputs low */
-
+    PORTB = (1 << PIN_BLUE);  /* blue on, all outputs low */
+    PORTB=0 ;// REMOVE!!
+    
     /* Timer0: CTC mode, prescaler /64, OCR0A = 124  →  1 ms tick @ 8 MHz */
     TCCR0A = (1 << WGM01);
     TCCR0B = (1 << CS01) | (1 << CS00);
     OCR0A  = 124;
     TIMSK  = (1 << OCIE0A);
+    /*led(PIN_RED, false);*/
     sei();
 
     state_t  state       = S_IDLE;
@@ -206,14 +216,14 @@ int main(void)
             launch_time = millis();
             motor_set(true);
             dt_set(false);
-            led(PIN_RED, true);
+            //led(PIN_RED, true);
             state = S_MOTOR;
         } else if (state != S_IDLE && held >= 250u) {
             /* Short press (≥0.25 s) released during flight → abort */
             motor_set(false);
             dt_set(false);
-            led(PIN_RED, false);
-            led(PIN_BLUE, true);
+            //led(PIN_RED, false);
+            //led(PIN_BLUE, true);
             state = S_IDLE;
         }
 
@@ -226,21 +236,22 @@ int main(void)
         switch (state) {
 
         case S_IDLE:
-            led(PIN_BLUE, true);
+	    led(PIN_BLUE, true);
+	    led(PIN_RED , false);
             break;
 
         case S_MOTOR:
-            led(PIN_BLUE, (bool)((now / BLINK_HALF_MS) & 1));
+	    led(PIN_BLUE, (bool)((now / BLINK_HALF_MS) & 1));
             led(PIN_RED,  true);
             if (elapsed >= (uint32_t)MOTOR_RUN_SECS * 1000UL) {
                 motor_set(false);
-                led(PIN_RED, false);
+                //led(PIN_RED, false);
                 state = S_GLIDE;
             }
             break;
 
         case S_GLIDE:
-            led(PIN_BLUE, (bool)((now / BLINK_HALF_MS) & 1));
+	    led(PIN_BLUE, (bool)((now / BLINK_HALF_MS) & 1));
             led(PIN_RED,  false);
             if (elapsed >= (uint32_t)DT_DELAY_SECS * 1000UL) {
                 dt_set(true);
