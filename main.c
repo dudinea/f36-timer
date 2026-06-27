@@ -2,6 +2,23 @@
  * E-36 Free-Flight Timer Firmware
  * Target: ATtiny85 @ 8 MHz (internal RC oscillator)
  *
+ *                      ATtiny85
+ *                   ┌────────────┐
+ *        RESET  PB5 ┤1          8├ VCC ──── +5V
+ *                   │            │
+ *    Motor ESC  PB3 ┤2          7├ PB2 ──┬── 10kΩ ── VCC
+ *      signal       │            │       └── [BUTTON] ── GND
+ *                   │            │
+ *     DT servo  PB4 ┤3          6├ PB1 ── 220Ω ── [RED LED] ── GND
+ *      signal       │            │
+ *                   │            │
+ *               GND ┤4          5├ PB0 ── 220Ω ── [BLUE LED] ── GND
+ *                   └────────────┘
+ *
+ *
+ *    Motor ESC signal (PB3) ────────────────► ESC signal wire
+ *    DT servo signal  (PB4) ────────────────► Servo signal wire
+ *
  * FUSE SETTINGS (avrdude):
  *   lfuse = 0xE2  — 8 MHz internal oscillator, CKDIV8 disabled
  *   hfuse = 0xDF  — default, RESET/ISP pin kept active (safe to reprogram)
@@ -21,7 +38,7 @@
  * Button behaviour:
  *   IDLE + hold ≥ 2 s, release  → saves hold duration as motor run time to
  *                                  EEPROM; blue/red blink alternately twice.
- *   IDLE + hold ≥ 1 s, release  → starts flight.
+ *   IDLE + hold ≥ 0.5 s, release  → starts flight.
  *   Flight + hold ≥ 0.25 s, release → aborts flight, returns to IDLE.
  *
  * Flight sequence:
@@ -31,6 +48,9 @@
  *   DT     Dethermalizer deploys after DT_DELAY_SECS from launch.
  *          Blue and red both blink.
  */
+#ifdef F_CPU
+#undef F_CPU
+#endif
 
 #define F_CPU 8000000UL
 
@@ -46,7 +66,7 @@
  * ================================================================ */
 #define MOTOR_RUN_MS_DEFAULT  7000u  /* motor run if EEPROM value is absent/invalid */
 #define MOTOR_RUN_MS_MAX     20000u  /* values above this are treated as invalid    */
-#define DT_DELAY_SECS           60u  /* seconds from launch until DT servo deploys  */
+#define DT_DELAY_SECS           90u  /* seconds from launch until DT servo deploys  */
 #define BLINK_HALF_MS  500u   /* LED blink half-period (ms) — 500 = 1 Hz   */
 
 /* EEPROM layout */
@@ -246,7 +266,7 @@ int main(void)
                 led(PIN_BLUE, true);  led(PIN_RED, false); wait_ms(200, 1);
                 led(PIN_BLUE, false); led(PIN_RED, true);  wait_ms(200, 1);
             }
-        } else if (state == S_IDLE && held >= 1000u) {
+        } else if (state == S_IDLE && held >= 500u) {
             /* Launch */
             launch_time = millis();
             motor_set(true);
