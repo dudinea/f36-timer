@@ -18,14 +18,18 @@
  *   PB0 — Blue LED (resistor to GND; steady in idle, blinks during flight)
  *   PB2 — Push button (10 kΩ pull-up to VCC, other side to GND; active-low)
  *
+ * Button behaviour:
+ *   IDLE + hold ≥ 2 s, release  → saves hold duration as motor run time to
+ *                                  EEPROM; blue/red blink alternately twice.
+ *   IDLE + hold ≥ 1 s, release  → starts flight.
+ *   Flight + hold ≥ 0.25 s, release → aborts flight, returns to IDLE.
+ *
  * Flight sequence:
- *   IDLE   Blue steady. Press button to launch.
- *   MOTOR  Motor at full throttle for MOTOR_RUN_SECS.
- *          Blue blinks, red steady on.
+ *   IDLE   Blue steady.
+ *   MOTOR  Motor at full throttle for motor_run_ms. Blue blinks, red on.
  *   GLIDE  Motor off. Blue blinks, red off.
- *   DT     Dethermalizer servo deploys after DT_DELAY_SECS from launch.
+ *   DT     Dethermalizer deploys after DT_DELAY_SECS from launch.
  *          Blue and red both blink.
- *   Any button press during flight → immediate abort → IDLE.
  */
 
 #define F_CPU 8000000UL
@@ -231,14 +235,25 @@ int main(void)
     for (;;) {
         /* ---- Button handling ------------------------------------------ */
         uint32_t held = button_held_ms();
-        if (state == S_IDLE && held >= 1000u) {
-            /* Long press (≥1 s) released → launch */
+        if (state == S_IDLE && held >= 2000u) {
+            /* Programming: hold duration → new motor run time */
+            uint16_t new_val = (held > MOTOR_RUN_MS_MAX)
+                               ? MOTOR_RUN_MS_MAX : (uint16_t)held;
+            eeprom_write_word(&ee_motor_run_ms, new_val);
+            motor_run_ms = new_val;
+            /* Confirm with two alternating blue/red blinks */
+            for (uint8_t i = 0; i < 2; i++) {
+                led(PIN_BLUE, true);  led(PIN_RED, false); wait_ms(200, 1);
+                led(PIN_BLUE, false); led(PIN_RED, true);  wait_ms(200, 1);
+            }
+        } else if (state == S_IDLE && held >= 1000u) {
+            /* Launch */
             launch_time = millis();
             motor_set(true);
             dt_set(false);
             state = S_MOTOR;
         } else if (state != S_IDLE && held >= 250u) {
-            /* Short press (≥0.25 s) released during flight → abort */
+            /* Abort flight, return to idle */
             motor_set(false);
             dt_set(false);
             state = S_IDLE;
