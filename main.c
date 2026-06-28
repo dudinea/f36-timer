@@ -48,10 +48,6 @@
  *   DT     Dethermalizer deploys after DT_DELAY_SECS from launch.
  *          Blue and red both blink.
  */
-#ifdef F_CPU
-#undef F_CPU
-#endif
-
 #define F_CPU 8000000UL
 
 #include <avr/io.h>
